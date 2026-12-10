@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KI Musik-Transkription</title>
+  <link rel="stylesheet" href="https://jsdelivr.net">
+  <script src="https://jsdelivr.net"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 30px auto; padding: 20px; background: #f1f5f9; color: #1e293b; }
+    .box { background: #fff; padding: 25px; border-radius: 14px; box-shadow: 0 8px 20px rgba(0,0,0,0.06); }
+    h1 { margin-top: 0; font-size: 1.6rem; }
+    .controls, .action-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 15px 0; align-items: center; }
+    select, input[type="file"], button { padding: 10px 14px; font-size: 0.95rem; border-radius: 8px; border: 1px solid #cbd5e1; }
+    button { background: #2563eb; color: #fff; border: none; cursor: pointer; font-weight: 600; }
+    button:disabled { background: #94a3b8; cursor: not-allowed; }
+    .btn-green { background: #059669; }
+    .btn-gray { background: #475569; }
+    .action-bar, .page-controls, #hinweis { display: none; }
+    #hinweis { background: #fef3c7; color: #92400e; padding: 10px; border-radius: 8px; margin-bottom: 12px; font-size: 0.9rem; }
+    #status { margin: 12px 0; font-weight: 600; color: #2563eb; }
+    #notenblatt { margin-top: 15px; overflow-x: auto; border: 1px solid #e2e8f0; border-radius: 8px; padding: 15px; }
+    .page-controls { gap: 12px; align-items: center; justify-content: center; margin-top: 15px; }
+    @media print {
+      .controls, .action-bar, .page-controls, #status, #hinweis, #audioPlayer, h1, p { display: none !important; }
+      #notenblatt { border: none; padding: 0; }
+    }
+  </style>
+</head>
+<body>
+
+<div class="box">
+  <h1>🎵 KI Musik-Transkription</h1>
+  <p>MP3 oder WAV hochladen – die KI erkennt die Noten kostenlos direkt im Browser.</p>
+
+  <div class="controls">
+    <input type="file" id="audioFile" accept="audio/mp3,audio/wav,audio/*">
+    <select id="instrument">
+      <option value="keyboard">🎹 Keyboard / Flügel</option>
+      <option value="akkordeon">🪗 Akkordeon</option>
+      <option value="floete">🪈 Flöte</option>
+      <option value="schlagzeug">🥁 Schlagzeug (Beta)</option>
+    </select>
+    <button id="startBtn">In Noten umwandeln</button>
+  </div>
+
+  <div id="hinweis">⚠️ <strong>Schlagzeug-Hinweis:</strong> Browser-KI erkennt Tonhöhen, aber keine Trommel-Typen. Es wird ein vereinfachter Rhythmus angezeigt.</div>
+  <div id="status">Bereit. Bitte Audiodatei auswählen.</div>
+
+  <div class="action-bar" id="actionBar">
+    <button id="downloadMidiBtn" class="btn-green">💾 MIDI speichern (.mid)</button>
+    <button id="printBtn" class="btn-gray">🖨️ Als PDF speichern / Drucken</button>
+  </div>
+
+  <div id="audioPlayer"></div>
+  <div id="notenblatt"></div>
+
+  <div class="page-controls" id="pageControls">
+    <button id="prevPage" class="btn-gray">⬅️ Zurück</button>
+    <span id="pageInfo">Seite 1 von 1</span>
+    <button id="nextPage" class="btn-gray">Weiter ➡️</button>
+  </div>
+</div>
+
+<script type="module">
+  import { BasicPitch, noteFramesToTime, addPitchBendsToNoteEvents, outputToNotesPoly } from 'https://esm.sh';
+
+  const fileInput = document.getElementById('audioFile');
+  const instrumentSelect = document.getElementById('instrument');
+  const startBtn = document.getElementById('startBtn');
+  const statusEl = document.getElementById('status');
+  const hinweisEl = document.getElementById('hinweis');
+  const notenEl = document.getElementById('notenblatt');
+  const audioPlayerEl = document.getElementById('audioPlayer');
+  const actionBar = document.getElementById('actionBar');
+  const pageControls = document.getElementById('pageControls');
+  const pageInfo = document.getElementById('pageInfo');
+  const prevBtn = document.getElementById('prevPage');
+  const nextBtn = document.getElementById('nextPage');
+
+  let allNotes = [];
+  let currentPage = 0;
+  const PER_PAGE = 96;
+
+  instrumentSelect.addEventListener('change', () => {
+    hinweisEl.style.display = instrumentSelect.value === 'schlagzeug' ? 'block' : 'none';
+  });
+
+  document.getElementById('printBtn').addEventListener('click', () => window.print());
+
+  document.getElementById('downloadMidiBtn').addEventListener('click', () => {
+    if (!allNotes.length) return;
+    const writeVar = (v) => {
+      let b = [v & 0x7F];
+      while ((v >>= 7) > 0) b.unshift((v & 0x7F) | 0x80);
+      return b;
+    };
+    const ev = [];
+    allNotes.forEach(n => {
+      const s = Math.round(n.startTimeSeconds * 960);
+      const e = Math.round((n.startTimeSeconds + Math.max(0.1, n.durationSeconds)) * 960);
+      const p = Math.min(127, Math.max(0, Math.round(n.pitchMidi)));
+      ev.push({ t: s, type: 0x90, p, v: 90 }, { t: e, type: 0x80, p, v: 0 });
+    });
+    ev.sort((a, b) => a.t - b.t);
+    let bytes = [], last = 0;
+    ev.forEach(x => { bytes.push(...writeVar(Math.max(0, x.t - last)), x.type, x.p, x.v); last = x.t; });
+    bytes.push(0x00, 0xFF, 0x2F, 0x00);
+    const l = bytes.length;
+    const head = [0x4D,0x54,0x68,0x64,0,0,0,6,0,0,0,1,1,0xE0, 0x4D,0x54,0x72,0x6B,(l>>24)&255,(l>>16)&255,(l>>8)&255,l&255];
+    const blob = new Blob([new Uint8Array([...head, ...bytes])], { type: 'audio/midi' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'noten_' + instrumentSelect.value + '.mid';
+    a.click();
+  });
+
+  function midiToAbc(m) {
+    const names = ['C', '^C', 'D', '^D', 'E', 'F', '^F', 'G', '^G', 'A', '^A', 'B'];
+    const oct = Math.floor(m / 12) - 1;
+    let n = names[m % 12];
+    if (oct === 4) return n;
+    if (oct === 5) return n.toLowerCase();
+    if (oct > 5) return n.toLowerCase() + "'".repeat(oct - 5);
+    return n + ",".repeat(4 - oct);
+  }
+
+  async function renderPage() {
+    const total = Math.ceil(allNotes.length / PER_PAGE);
+    const slice = allNotes.slice(currentPage * PER_PAGE, (currentPage + 1) * PER_PAGE);
+    const inst = instrumentSelect.value;
+    const map = {
+      keyboard: { clef: 'treble', title: 'Keyboard / Flügel', prog: 0 },
+      akkordeon: { clef: 'treble', title: 'Akkordeon', prog: 21 },
+      floete: { clef: 'treble', title: 'Flöte', prog: 73 },
+      schlagzeug: { clef: 'perc', title: 'Schlagzeug', prog: 115 }
+    };
+    const cfg = map[inst];
+    let abcBody = '';
+    slice.forEach((n, i) => {
+      abcBody += (inst === 'schlagzeug' ? 'c' : midiToAbc(n.pitchMidi)) + ' ';
+      if ((i + 1) % 8 === 0) abcBody += '| ';
+      if ((i + 1) % 32 === 0) abcBody += '\n';
+    });
+
+    const abc = 'X:1\nT:' + cfg.title + ' (Seite ' + (currentPage + 1) + ')\nM:4/4\nL:1/8\n%%MIDI program ' + cfg.prog + '\nK:C clef=' + cfg.clef + '\n' + abcBody + '|]';
+    const vis = ABCJS.renderAbc('notenblatt', abc, { responsive: 'resize' })[0];
+
+    if (ABCJS.synth.supportsAudio()) {
+      audioPlayerEl.innerHTML = '';
+      const ctrl = new ABCJS.synth.SynthController();
+      ctrl.load('#audioPlayer', null, { displayPlay: true, displayProgress: true, displayRestart: true });
+      const synth = new ABCJS.synth.CreateSynth();
+      await synth.init({ visualObj: vis });
+      await ctrl.setTune(vis, false);
+    }
+
+    pageInfo.textContent = 'Seite ' + (currentPage + 1) + ' von ' + total;
+    prevBtn.disabled = currentPage === 0;
+    nextBtn.disabled = currentPage >= total - 1;
+    pageControls.style.display = total > 1 ? 'flex' : 'none';
+  }
+
+  prevBtn.addEventListener('click', () => { if (currentPage > 0) { currentPage--; renderPage(); } });
+  nextBtn.addEventListener('click', () => { if (currentPage < Math.ceil(allNotes.length / PER_PAGE) - 1) { currentPage++; renderPage(); } });
+
+  startBtn.addEventListener('click', async () => {
+    const file = fileInput.files[0];
+    if (!file) { statusEl.textContent = '❌ Bitte zuerst eine Audiodatei auswählen!'; return; }
+
+    startBtn.disabled = true;
+    notenEl.innerHTML = '';
+    audioPlayerEl.innerHTML = '';
+    actionBar.style.display = 'none';
+    pageControls.style.display = 'none';
+    allNotes = [];
+    currentPage = 0;
+    statusEl.textContent = '⏳ Audio wird dekodiert...';
+
+    try {
+      const buf = await file.arrayBuffer();
+      const SR = 22050;
+      const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR });
+      const audio = await ctx.decodeAudioData(buf);
+      const mono = audio.getChannelData(0);
+
+      const chunkLen = 30 * SR;
+      const chunks = Math.ceil(mono.length / chunkLen);
+      const bp = new BasicPitch('https://jsdelivr.net');
+
+      for (let i = 0; i < chunks; i++) {
+        const part = mono.slice(i * chunkLen, Math.min((i + 1) * chunkLen, mono.length));
+        const frames = [], onsets = [], contours = [];
+
+        await bp.evaluateModel(
+          part,
+          (f, o, c) => { frames.push(...f); onsets.push(...o); contours.push(...c); },
+          (p) => { statusEl.textContent = '⏳ Analysiere Abschnitt ' + (i + 1) + '/' + chunks + ' (' + Math.round(((i + p) / chunks) * 100) + '%)...'; }
+        );
+
+        const notes = noteFramesToTime(addPitchBendsToNoteEvents(contours, outputToNotesPoly(frames, onsets, 0.5, 0.3, 5)));
+        notes.forEach(n => { n.startTimeSeconds += i * 30; allNotes.push(n); });
+      }
+
+      if (!allNotes.length) { statusEl.textContent = '⚠️ Keine Noten erkannt.'; startBtn.disabled = false; return; }
+
+      allNotes.sort((a, b) => a.startTimeSeconds - b.startTimeSeconds);
+      await renderPage();
+      actionBar.style.display = 'flex';
+      statusEl.textContent = '✅ Fertig! ' + allNotes.length + ' Noten erkannt.';
+    } catch (e) {
+      console.error(e);
+      statusEl.textContent = '❌ Fehler! Bitte Seite über einen Webserver öffnen (nicht file://).';
+    }
+    startBtn.disabled = false;
+  });
+</script>
+</body>
+</html>
